@@ -1,4 +1,8 @@
-// Nonogram solver v4: exact line propagation (forward/backward DP over block
+// Nonogram solver v5: for large puzzles, a projection solver (relaxed
+// reflect-reflect / divide-and-concur over row and column replicas, each
+// line projected onto its nearest clue-satisfying pattern by automaton DP)
+// runs first under a set-wide sweep budget; anything it does not finish
+// falls back to the v4 pipeline: exact line propagation (forward/backward DP over block
 // placements), probing at the root (each unknown cell tried both ways; a
 // value that contradicts is ruled out, and cells both trials agree on are
 // kept), then deterministic depth-first search. At a stuck search node the
@@ -374,8 +378,340 @@ function enumeratePlacements(line: Int8Array, clue: number[], limit: number): In
   return out;
 }
 
-function solvePuzzle(p: Puzzle): Int8Array {
-  const budget: Budget = { work: 0, limit: Math.min(workLimit(p.w, p.h, 0), workRemaining()) };
+// ===== RRR (relaxed reflect-reflect / divide-and-concur) solver =====
+// Used for large puzzles, where line propagation leaves almost every cell
+// unknown and the DFS rarely reaches a solution. Cells carry two real
+// replicas (row view / column view); each sweep projects every row replica
+// set and every column replica set onto its nearest clue-satisfying binary
+// pattern (max-weight pattern by automaton DP) and relaxes the replicas
+// toward consensus. Deterministic: fixed attempt table, fixed seeds, sweep
+// budgets counted in work, never time.
+
+interface RrrAuto {
+  trans0: Int32Array;
+  trans1: Int32Array;
+  accept: Uint8Array;
+  start: number;
+  n: number;
+  // Per line length, the [lo, hi] state-index band reachable at each
+  // position; filled by makeRrrSession once the line length is known.
+  bandLo: Int32Array[];
+  bandHi: Int32Array[];
+}
+
+function buildRrrAuto(clue: number[]): RrrAuto {
+  const k = clue.length;
+  const maxL = Math.max(0, ...clue);
+  const W = maxL + 1;
+  const raw = (j: number, r: number) => j * W + r;
+  const remap = new Int32Array((k + 1) * W).fill(-1);
+  let n = 0;
+  for (let j = 0; j <= k; j++) {
+    const rMax = j < k ? clue[j]! : 0;
+    for (let r = 0; r <= rMax; r++) remap[raw(j, r)] = n++;
+  }
+  const trans0 = new Int32Array(n).fill(-1);
+  const trans1 = new Int32Array(n).fill(-1);
+  const accept = new Uint8Array(n);
+  const setT = (j: number, r: number, v: number, tj: number, tr: number) => {
+    const s = remap[raw(j, r)]!;
+    const t = remap[raw(tj, tr)]!;
+    if (v === 0) trans0[s] = t; else trans1[s] = t;
+  };
+  for (let j = 0; j <= k; j++) {
+    const rMax = j < k ? clue[j]! : 0;
+    for (let r = 0; r <= rMax; r++) {
+      if (r === 0) {
+        setT(j, 0, 0, j, 0);
+        if (j < k) setT(j, 0, 1, j, 1);
+      } else {
+        if (r === clue[j]!) setT(j, r, 0, j + 1, 0);
+        if (r < clue[j]!) setT(j, r, 1, j, r + 1);
+      }
+    }
+  }
+  accept[remap[raw(k, 0)]!] = 1;
+  if (k > 0) accept[remap[raw(k - 1, clue[k - 1]!)]!] = 1;
+  return { trans0, trans1, accept, start: remap[raw(0, 0)]!, n, bandLo: [], bandHi: [] };
+}
+
+// Forward-reachable state band per position for a line of length n.
+function computeBand(auto: RrrAuto, n: number): void {
+  if (auto.bandLo[n]) return;
+  const S = auto.n;
+  const lo = new Int32Array(n + 1);
+  const hi = new Int32Array(n + 1);
+  let cur = new Uint8Array(S);
+  cur[auto.start] = 1;
+  for (let i = 0; i <= n; i++) {
+    let l = S;
+    let r = -1;
+    for (let s = 0; s < S; s++) if (cur[s]) { if (s < l) l = s; if (s > r) r = s; }
+    lo[i] = l;
+    hi[i] = r;
+    if (i === n) break;
+    const nxt = new Uint8Array(S);
+    for (let s = 0; s < S; s++) {
+      if (!cur[s]) continue;
+      const t0 = auto.trans0[s]!;
+      if (t0 >= 0) nxt[t0] = 1;
+      const t1 = auto.trans1[s]!;
+      if (t1 >= 0) nxt[t1] = 1;
+    }
+    cur = nxt;
+  }
+  auto.bandLo[n] = lo;
+  auto.bandHi[n] = hi;
+}
+
+class LineProjector {
+  score: Float64Array;
+  backS: Int32Array;
+  backV: Uint8Array;
+  constructor(maxN: number, maxStates: number) {
+    this.score = new Float64Array((maxN + 1) * maxStates);
+    this.backS = new Int32Array((maxN + 1) * maxStates);
+    this.backV = new Uint8Array((maxN + 1) * maxStates);
+  }
+  // Nearest clue-satisfying binary pattern to vals (in +-1 preference
+  // space: filled gains vals[i], empty gains -vals[i]). Writes 0/1 to out.
+  project(auto: RrrAuto, vals: Float64Array, n: number, out: Uint8Array): void {
+    const S = auto.n;
+    const { score, backS, backV } = this;
+    const bandLo = auto.bandLo[n]!;
+    const bandHi = auto.bandHi[n]!;
+    for (let s = bandLo[0]!; s <= bandHi[0]!; s++) score[s] = -Infinity;
+    score[auto.start] = 0;
+    for (let i = 0; i < n; i++) {
+      const cur = i * S;
+      const nxt = (i + 1) * S;
+      for (let s = bandLo[i + 1]!; s <= bandHi[i + 1]!; s++) score[nxt + s] = -Infinity;
+      const vi = vals[i]!;
+      for (let s = bandLo[i]!; s <= bandHi[i]!; s++) {
+        const sc = score[cur + s]!;
+        if (sc === -Infinity) continue;
+        const t0 = auto.trans0[s]!;
+        if (t0 >= 0) {
+          const ns = sc - vi;
+          if (ns > score[nxt + t0]!) { score[nxt + t0] = ns; backS[nxt + t0] = s; backV[nxt + t0] = 0; }
+        }
+        const t1 = auto.trans1[s]!;
+        if (t1 >= 0) {
+          const ns = sc + vi;
+          if (ns > score[nxt + t1]!) { score[nxt + t1] = ns; backS[nxt + t1] = s; backV[nxt + t1] = 1; }
+        }
+      }
+    }
+    let best = -Infinity;
+    let bs = -1;
+    for (let s = bandLo[n]!; s <= bandHi[n]!; s++) {
+      if (auto.accept[s] && score[n * S + s]! > best) { best = score[n * S + s]!; bs = s; }
+    }
+    let s = bs;
+    for (let i = n - 1; i >= 0; i--) {
+      const ix = (i + 1) * S + s;
+      out[i] = backV[ix]!;
+      s = backS[ix]!;
+    }
+  }
+}
+
+// Shared sweep budget across the whole set (deterministic work accounting).
+const RRR_GLOBAL_SWEEP_LIMIT = 9500;
+const RRR_MEDIUM_SWEEP_LIMIT = 1200;
+
+interface RrrAttempt { beta: number; seed: number; cap: number }
+const RRR_ATTEMPTS: RrrAttempt[] = [
+  { beta: 0.5, seed: 123456789, cap: 4500 },
+  { beta: 0.65, seed: 424242, cap: 3500 },
+  { beta: 0.5, seed: 999331, cap: 3000 },
+];
+
+// A resumable RRR session for one puzzle: run() spends up to the given
+// number of sweeps continuing the current attempt (fresh replicas when an
+// attempt's cap is reached and the next begins). Returns true once solved.
+interface RrrSession {
+  p: Puzzle;
+  solved: boolean;
+  grid: Int8Array | null;
+  bestDisagree: number;
+  run: (budget: number) => number; // returns sweeps actually used
+}
+
+function makeRrrSession(p: Puzzle, attempts: RrrAttempt[]): RrrSession {
+  const { w, h } = p;
+  const N = w * h;
+  const rowAutos = p.rows.map(buildRrrAuto);
+  const colAutos = p.cols.map(buildRrrAuto);
+  for (const a of rowAutos) computeBand(a, w);
+  for (const a of colAutos) computeBand(a, h);
+  let maxStates = 0;
+  for (const a of rowAutos) maxStates = Math.max(maxStates, a.n);
+  for (const a of colAutos) maxStates = Math.max(maxStates, a.n);
+  const proj = new LineProjector(Math.max(w, h), maxStates);
+  const R = new Float64Array(N);
+  const C = new Float64Array(N);
+  const pR = new Float64Array(N);
+  const pC = new Float64Array(N);
+  const lineVals = new Float64Array(Math.max(w, h));
+  const linePat = new Uint8Array(Math.max(w, h));
+  const projectInto = (srcArr: Float64Array, dst: Float64Array, byRow: boolean): void => {
+    if (byRow) {
+      for (let y = 0; y < h; y++) {
+        for (let i = 0; i < w; i++) lineVals[i] = srcArr[y * w + i]!;
+        proj.project(rowAutos[y]!, lineVals, w, linePat);
+        for (let i = 0; i < w; i++) dst[y * w + i] = linePat[i] === 1 ? 1 : -1;
+      }
+    } else {
+      for (let x = 0; x < w; x++) {
+        for (let i = 0; i < h; i++) lineVals[i] = srcArr[i * w + x]!;
+        proj.project(colAutos[x]!, lineVals, h, linePat);
+        for (let i = 0; i < h; i++) dst[i * w + x] = linePat[i] === 1 ? 1 : -1;
+      }
+    }
+  };
+  const verify = (g: Float64Array): boolean => {
+    for (let y = 0; y < h; y++) {
+      let runLen = 0;
+      let ci = 0;
+      const clue = p.rows[y]!;
+      for (let x = 0; x < w; x++) {
+        if (g[y * w + x]! > 0) runLen++;
+        else if (runLen > 0) { if (clue[ci++] !== runLen) return false; runLen = 0; }
+      }
+      if (runLen > 0) { if (clue[ci++] !== runLen) return false; }
+      if (ci !== clue.length) return false;
+    }
+    for (let x = 0; x < w; x++) {
+      let runLen = 0;
+      let ci = 0;
+      const clue = p.cols[x]!;
+      for (let y = 0; y < h; y++) {
+        if (g[y * w + x]! > 0) runLen++;
+        else if (runLen > 0) { if (clue[ci++] !== runLen) return false; runLen = 0; }
+      }
+      if (runLen > 0) { if (clue[ci++] !== runLen) return false; }
+      if (ci !== clue.length) return false;
+    }
+    return true;
+  };
+  let attemptIdx = -1;
+  let sweepsInAttempt = 0;
+  let rngState = 0;
+  let sinceImprove = 0;
+  let bestDisagree = Infinity;
+  const startAttempt = (): boolean => {
+    attemptIdx++;
+    if (attemptIdx >= attempts.length) return false;
+    const at = attempts[attemptIdx]!;
+    R.fill(0);
+    C.fill(0);
+    rngState = at.seed;
+    sweepsInAttempt = 0;
+    sinceImprove = 0;
+    bestDisagree = Infinity;
+    return true;
+  };
+  const sess: RrrSession = {
+    p,
+    solved: false,
+    grid: null,
+    bestDisagree: Infinity,
+    run: (budget: number): number => {
+      let used = 0;
+      while (used < budget && !sess.solved) {
+        if (attemptIdx < 0 || sweepsInAttempt >= attempts[attemptIdx]!.cap) {
+          if (!startAttempt()) break;
+        }
+        const at = attempts[attemptIdx]!;
+        const rnd = (): number => {
+          rngState = (rngState * 1103515245 + 12345) & 0x7fffffff;
+          return rngState / 0x80000000;
+        };
+        projectInto(C, pR, true);
+        projectInto(R, pC, false);
+        let disagree = 0;
+        for (let i = 0; i < N; i++) if (pR[i] !== pC[i]) disagree++;
+        if (disagree < bestDisagree) { bestDisagree = disagree; sinceImprove = 0; } else sinceImprove++;
+        sess.bestDisagree = bestDisagree;
+        used++;
+        sweepsInAttempt++;
+        // Stagnation cutoff: an attempt still far from consensus after
+        // 2500 sweeps is abandoned instead of grinding to its cap.
+        if (sweepsInAttempt >= 2500 && bestDisagree > 100) sweepsInAttempt = at.cap;
+        if (disagree === 0) {
+          if (verify(pR)) {
+            const grid = new Int8Array(N);
+            for (let i = 0; i < N; i++) grid[i] = pR[i]! > 0 ? FILLED : EMPTY;
+            sess.grid = grid;
+            sess.solved = true;
+          }
+          // consensus but not a solution cannot happen (row and column
+          // projections both satisfy their clues); treat as attempt end.
+          if (!sess.solved) sweepsInAttempt = at.cap;
+          break;
+        }
+        const beta = at.beta;
+        for (let i = 0; i < N; i++) {
+          const m = (R[i]! + C[i]!) / 2;
+          R[i] = R[i]! + beta * (pR[i]! - m);
+          C[i] = C[i]! + beta * (pC[i]! - m);
+        }
+        if (sinceImprove >= 80) {
+          sinceImprove = 0;
+          const dis: number[] = [];
+          for (let i = 0; i < N; i++) if (pR[i] !== pC[i]) dis.push(i);
+          const kicks = Math.min(dis.length, 30 + Math.floor(rnd() * 60));
+          for (let k = 0; k < kicks; k++) {
+            const i = dis[Math.floor(rnd() * dis.length)]!;
+            const v = (rnd() < 0.5 ? -1 : 1) * (0.5 + rnd());
+            R[i] = v;
+            C[i] = v;
+          }
+        }
+      }
+      return used;
+    },
+  };
+  return sess;
+}
+
+// Verify a finished grid (FILLED/EMPTY per cell) against every clue.
+function verifyGrid(p: Puzzle, grid: Int8Array): boolean {
+  const { w, h } = p;
+  for (let y = 0; y < h; y++) {
+    let runLen = 0;
+    let ci = 0;
+    const clue = p.rows[y]!;
+    for (let x = 0; x < w; x++) {
+      if (grid[y * w + x] === FILLED) runLen++;
+      else if (runLen > 0) { if (clue[ci++] !== runLen) return false; runLen = 0; }
+    }
+    if (runLen > 0) { if (clue[ci++] !== runLen) return false; }
+    if (ci !== clue.length) return false;
+  }
+  for (let x = 0; x < w; x++) {
+    let runLen = 0;
+    let ci = 0;
+    const clue = p.cols[x]!;
+    for (let y = 0; y < h; y++) {
+      if (grid[y * w + x] === FILLED) runLen++;
+      else if (runLen > 0) { if (clue[ci++] !== runLen) return false; runLen = 0; }
+    }
+    if (runLen > 0) { if (clue[ci++] !== runLen) return false; }
+    if (ci !== clue.length) return false;
+  }
+  return true;
+}
+
+function solvePuzzle(p: Puzzle, largeDfsBudget = 0): Int8Array {
+  const isLarge = p.w * p.h > 2500;
+  const budget: Budget = {
+    work: 0,
+    limit: isLarge && largeDfsBudget > 0
+      ? Math.min(largeDfsBudget, workRemaining())
+      : Math.min(workLimit(p.w, p.h, 0), workRemaining()),
+  };
   let aborted = false;
   const start = new Int8Array(p.w * p.h).fill(UNKNOWN);
   let strategy = 0;
@@ -466,8 +802,9 @@ function solvePuzzle(p: Puzzle): Int8Array {
   sharedWork.used += budget.work;
   if (solved) return solved;
   // Second attempt with the alternate branching strategy (most biased cell
-  // first, minority value first) on a fresh work budget.
-  if (workRemaining() > 0) {
+  // first, minority value first) on a fresh work budget. Skipped when this
+  // call is the bounded DFS fallback for a large puzzle.
+  if (largeDfsBudget === 0 && workRemaining() > 0) {
     strategy = 1;
     budget.limit = Math.min(workLimit(p.w, p.h, 1), workRemaining());
     budget.work = 0;
@@ -500,15 +837,79 @@ function parsePuzzle(text: string): Puzzle {
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
-  const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const grid = solvePuzzle(puzzle);
+const ids = readdirSync(I).sort();
+const puzzles = ids.map((id) => parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')));
+const writeSolution = (pi: number, grid: Int8Array): void => {
+  const puzzle = puzzles[pi]!;
   const rows: string[] = [];
   for (let y = 0; y < puzzle.h; y++) {
     let s = '';
     for (let x = 0; x < puzzle.w; x++) s += grid[y * puzzle.w + x] === FILLED ? '#' : '.';
     rows.push(s);
   }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
+  mkdirSync(join(O, ids[pi]!), { recursive: true });
+  writeFileSync(join(O, ids[pi]!, 'solution.txt'), rows.join('\n') + '\n');
+};
+// Small and medium puzzles: the v4 pipeline. A medium it cannot finish gets
+// one bounded RRR session from a small shared pool.
+let mediumSweeps = RRR_MEDIUM_SWEEP_LIMIT;
+const largeIdx: number[] = [];
+for (let pi = 0; pi < ids.length; pi++) {
+  const puzzle = puzzles[pi]!;
+  const cells = puzzle.w * puzzle.h;
+  if (cells > 2500) { largeIdx.push(pi); continue; }
+  let grid = solvePuzzle(puzzle);
+  if (!verifyGrid(puzzle, grid) && cells > 900 && mediumSweeps > 0) {
+    const sess = makeRrrSession(puzzle, [RRR_ATTEMPTS[0]!]);
+    mediumSweeps -= sess.run(Math.min(1200, mediumSweeps));
+    if (sess.solved && sess.grid) grid = sess.grid;
+  }
+  writeSolution(pi, grid);
+}
+// Large puzzles: RRR sessions in rounds, so every large gets a first share
+// of the sweep budget before any single one can consume it all.
+const sessions = largeIdx.map((pi) => makeRrrSession(puzzles[pi]!, RRR_ATTEMPTS));
+let rrrGlobal = RRR_GLOBAL_SWEEP_LIMIT;
+let roundNo = 0;
+const prevBest = sessions.map(() => Infinity);
+for (const round of [1500, 3000, 2500, 2500]) {
+  roundNo++;
+  const order = sessions.map((_, i) => i);
+  if (roundNo > 1) {
+    // Serve the sessions that improved most in the previous round first:
+    // steady closers convert extra sweeps into solutions, while a session
+    // whose best disagreement has stopped moving is likely plateaued.
+    const gain = sessions.map((s, i) => prevBest[i]! - s.bestDisagree);
+    order.sort((a, b) => (gain[b]! - gain[a]!) || (sessions[a]!.bestDisagree - sessions[b]!.bestDisagree) || (a - b));
+  }
+  for (const si of order) {
+    if (rrrGlobal <= 0) break;
+    const sess = sessions[si]!;
+    if (sess.solved) continue;
+    rrrGlobal -= sess.run(Math.min(round, rrrGlobal));
+  }
+  for (let i = 0; i < sessions.length; i++) prevBest[i] = sessions[i]!.bestDisagree;
+  if (rrrGlobal <= 0) break;
+}
+let largeFallbacks = 0;
+for (let li = 0; li < largeIdx.length; li++) {
+  const sess = sessions[li]!;
+  if (sess.solved && sess.grid) {
+    writeSolution(largeIdx[li]!, sess.grid);
+  } else {
+    // Bounded DFS fallback (first strategy only, capped work), which still
+    // ends in the propagation fallback grid if the search does not finish.
+    const cap = largeFallbacks < 1 ? 25000 : 0;
+    largeFallbacks++;
+    const grid = cap > 0
+      ? solvePuzzle(puzzles[largeIdx[li]!]!, cap)
+      : (() => {
+          const g = new Int8Array(puzzles[largeIdx[li]!]!.w * puzzles[largeIdx[li]!]!.h).fill(UNKNOWN);
+          const b: Budget = { work: 0, limit: 40000 };
+          propagate(puzzles[largeIdx[li]!]!, g, b);
+          for (let i = 0; i < g.length; i++) if (g[i] === UNKNOWN) g[i] = EMPTY;
+          return g;
+        })();
+    writeSolution(largeIdx[li]!, grid);
+  }
 }
