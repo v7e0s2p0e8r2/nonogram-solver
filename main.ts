@@ -1,10 +1,13 @@
-// Nonogram solver v3: exact line propagation (forward/backward DP over block
+// Nonogram solver v4: exact line propagation (forward/backward DP over block
 // placements), probing at the root (each unknown cell tried both ways; a
 // value that contradicts is ruled out, and cells both trials agree on are
 // kept), then deterministic depth-first search. At a stuck search node the
 // solver counts placements per line (capped), branches over the whole line
-// when its placement count is small, and otherwise branches on the most
-// balanced cell of the most constrained line. Cells: -1 unknown, 0 empty,
+// when its placement count is small, and otherwise branches on a cell of the
+// most constrained line. If the first search exhausts its work budget, a
+// second search runs with the opposite cell choice (most biased cell,
+// minority value first) on its own budget. One work budget is shared by
+// the whole set, which bounds the total running time. Cells: -1 unknown, 0 empty,
 // 1 filled. No clock, no randomness, no environment reads: the search budget
 // is counted in work units, so two runs on the same set write identical bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -15,17 +18,27 @@ const EMPTY = 0;
 const FILLED = 1;
 const CAP = 4096;
 
-function workLimit(w: number, h: number): number {
+function workLimit(w: number, h: number, attempt: number): number {
   const n = w * h;
   if (n <= 900) return 60000;
-  if (n <= 2500) return 120000;
-  return 40000;
+  if (n <= 2500) return attempt === 0 ? 200000 : 150000;
+  return 70000;
 }
-function probeLimit(w: number, h: number): number {
+function probeLimit(w: number, h: number, attempt: number): number {
   const n = w * h;
   if (n <= 900) return 20000;
-  if (n <= 2500) return 90000;
-  return 15000;
+  if (n <= 2500) return attempt === 0 ? 120000 : 100000;
+  return 40000;
+}
+
+// One work budget is shared by the whole set of ten puzzles, so the total
+// search effort (and with it the running time) stays bounded no matter how
+// the individual puzzles behave. Work is counted, never timed, so the cap
+// itself is deterministic.
+const GLOBAL_WORK_LIMIT = 650000;
+const sharedWork = { used: 0 };
+function workRemaining(): number {
+  return Math.max(0, GLOBAL_WORK_LIMIT - sharedWork.used);
 }
 
 // Solve one line: line holds current values, clue the block lengths. Writes
@@ -362,16 +375,18 @@ function enumeratePlacements(line: Int8Array, clue: number[], limit: number): In
 }
 
 function solvePuzzle(p: Puzzle): Int8Array {
-  const budget: Budget = { work: 0, limit: workLimit(p.w, p.h) };
+  const budget: Budget = { work: 0, limit: Math.min(workLimit(p.w, p.h, 0), workRemaining()) };
   let aborted = false;
   const start = new Int8Array(p.w * p.h).fill(UNKNOWN);
+  let strategy = 0;
+
   const lineBuf = new Int8Array(Math.max(p.w, p.h));
 
   const dfs = (grid: Int8Array, depth: number): Int8Array | null => {
     if (aborted) return null;
     let st: string;
     if (depth === 0) {
-      st = probe(p, grid, budget, probeLimit(p.w, p.h));
+      st = probe(p, grid, budget, probeLimit(p.w, p.h, strategy));
       if (budget.work > budget.limit) { aborted = true; return null; }
     } else {
       st = propagate(p, grid, budget);
@@ -421,19 +436,22 @@ function solvePuzzle(p: Puzzle): Int8Array {
     const clue = bestIsRow ? p.rows[bestIdx]! : p.cols[bestIdx]!;
     const { total, fill } = fillCounts(lineBuf.subarray(0, len), clue);
     let cell = -1;
-    let bestBal = Infinity;
+    let bestBal = strategy === 0 ? Infinity : -1;
     let cellFill = 0;
     for (let t = 0; t < len; t++) {
       if (lineBuf[t] !== UNKNOWN) continue;
       const bal = Math.abs(fill[t]! * 2 - total);
-      if (bal < bestBal) {
+      if (strategy === 0 ? bal < bestBal : bal > bestBal) {
         bestBal = bal;
         cell = bestIsRow ? bestIdx * p.w + t : t * p.w + bestIdx;
         cellFill = fill[t]!;
       }
     }
     if (cell < 0) return null;
-    const order = cellFill * 2 >= total ? [FILLED, EMPTY] : [EMPTY, FILLED];
+    const majorityFirst = cellFill * 2 >= total;
+    const order = strategy === 0
+      ? (majorityFirst ? [FILLED, EMPTY] : [EMPTY, FILLED])
+      : (majorityFirst ? [EMPTY, FILLED] : [FILLED, EMPTY]);
     for (const v of order) {
       const child = grid.slice();
       child[cell] = v;
@@ -444,10 +462,22 @@ function solvePuzzle(p: Puzzle): Int8Array {
     return null;
   };
 
-  const solved = dfs(start, 0);
+  let solved = dfs(start, 0);
+  sharedWork.used += budget.work;
   if (solved) return solved;
+  // Second attempt with the alternate branching strategy (most biased cell
+  // first, minority value first) on a fresh work budget.
+  if (workRemaining() > 0) {
+    strategy = 1;
+    budget.limit = Math.min(workLimit(p.w, p.h, 1), workRemaining());
+    budget.work = 0;
+    aborted = false;
+    solved = dfs(start, 0);
+    sharedWork.used += budget.work;
+    if (solved) return solved;
+  }
   const fallback = new Int8Array(p.w * p.h).fill(UNKNOWN);
-  const b2: Budget = { work: 0, limit: workLimit(p.w, p.h) };
+  const b2: Budget = { work: 0, limit: Math.min(workLimit(p.w, p.h, 0), workRemaining()) };
   propagate(p, fallback, b2);
   for (let i = 0; i < fallback.length; i++) if (fallback[i] === UNKNOWN) fallback[i] = EMPTY;
   return fallback;
